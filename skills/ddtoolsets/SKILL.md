@@ -11,15 +11,14 @@ The id of the Datadog MCP Server referenced on this document is `plugin:datadog:
 
 **This is a hard gate, not a suggestion.** You MUST actually read [references/mcp-settings.md](references/mcp-settings.md) before proceeding and writing any user-facing text, asking any question, or performing any file edit suggested by this skill — even if you believe you already know its contents from a prior turn or a prior session. Do not answer from memory of Datadog site codes, domains, or file paths; the tables and path rules in that file are the only authoritative source, and they can differ from your general knowledge or from what you've seen in other contexts.
 
-The `references/mcp-settings.md` file contains the `datadog-server-state` check, registration file location, and editing rules used by the flows below.
+The `references/mcp-settings.md` file contains the `datadog-server-state` check and the other shared rules used by the flows below.
 
 ## Entry flow
 
 Check the `datadog-server-state` (see `mcp-settings.md`). Use the `datadog://mcp/toolsets` resource on the plugin's Datadog MCP server as the MCP call (do NOT use any other Datadog MCP server). Do not output anything until the `datadog-server-state` and resource content are available, and proceed based on the results:
 
 - **datadog-server-state=working** AND **valid content** — without any preamble, go to the [Toolsets Flow](#toolsets-flow).
-- **datadog-server-state=not-setup** — without any preamble, tell the user the plugin is not set up and instruct them to run `/ddsetup`, and stop.
-- **datadog-server-state=not-working** OR **not valid content** — without any preamble, tell the user the server is configured but not working, instruct them to run `/ddconfig`, and stop.
+- **datadog-server-state=not-working** OR **not valid content** — without any preamble, tell the user the plugin's Datadog MCP server is not connected, give them the steps in "Configure the MCP Domain" in `mcp-settings.md`, and stop.
 
 When communicating with the user below, describe the server state and actions in plain language. Do not reveal what was checked, what was found, or any implementation details like file contents or variable values.
 
@@ -40,14 +39,11 @@ Toolset aliases are a convenience, not a separate capability — a toolset alias
 
 ### How toolset defaults work
 
-The `DD_MCP_TOOLSETS` default value in the registration file controls which toolsets are active. It has two states:
+The **Datadog MCP toolsets** plugin option (`mcp_toolsets`) controls which toolsets are active. Claude Code stores it in the user's settings, so it survives plugin updates. Until the user changes it, it holds the plugin's default list, `core,visualizations`.
 
-- **Empty** (`${DD_MCP_TOOLSETS:-}`) — the server decides which toolsets to enable. This is the preferred state because the plugin automatically picks up new default toolsets added by the server in the future.
-- **Explicit** (`${DD_MCP_TOOLSETS:-core,alerting}`) — exactly these toolsets are enabled, nothing more. The server's defaults are ignored. If the server adds a new default toolset later, this plugin will NOT pick it up.
+Always save an explicit comma-separated list — never an empty value.
 
-The order of toolsets in the comma-separated list is not meaningful. `core,alerting` and `alerting,core` are equivalent. When comparing lists (e.g. to check if the result matches the defaults), compare as sets, not strings.
-
-When computing changes, always prefer empty over an explicit list that happens to match the current defaults. See the editing rule in `mcp-settings.md` for how to set an empty default value.
+The order of toolsets in the comma-separated list is not meaningful. `core,alerting` and `alerting,core` are equivalent. When comparing lists, compare as sets, not strings.
 
 ### 1. Gather toolset information
 
@@ -55,9 +51,11 @@ Use the content of the `datadog://mcp/toolsets` resource from the plugin's Datad
 
 A toolset alias shows as currently enabled when every toolset in its `expandsTo` set is currently enabled.
 
-Also read the current `DD_MCP_TOOLSETS` default value from the registration file. If it is empty, the user is currently using server defaults. If it has an explicit list, those are the manually selected toolsets.
+Also read the saved `mcp_toolsets` plugin option, silently: find the plugin id as described in "Saving plugin options" in `mcp-settings.md`, then run `claude plugin configure '<id>' --json`. The saved value is the user's current selection, and every change below starts from it. If the option is unset, the current selection is `core,visualizations`. If the option cannot be read, tell the user to manage **Datadog MCP toolsets** in `/config`, and stop.
 
-Any toolset name in the registration file that does not appear in the `datadog://mcp/toolsets` resource is unknown — ignore it when presenting to the user and silently drop it when writing the updated list.
+The resource reports the toolsets the running server has enabled, which can differ from the saved selection: a saved change takes effect only once the server reconnects after `/reload-plugins`, and a `DD_MCP_TOOLSETS` environment variable overrides the option. If they differ, show the saved selection as the one being edited, and tell the user it is not active yet: they need to follow the reload and reconnect steps in [5. Confirm](#5-confirm), or an environment variable may be overriding it.
+
+Any toolset name in the current selection that does not appear in the `datadog://mcp/toolsets` resource is unknown — ignore it when presenting to the user and silently drop it when writing the updated list.
 
 ### 2. Understand the user's intent
 
@@ -75,38 +73,25 @@ The user may refer to a toolset by its individual name or by a toolset alias nam
 
 ### 3. Compute the new toolset list
 
-Apply the user's changes to produce a new comma-separated value for `DD_MCP_TOOLSETS`:
+Apply the user's changes to produce a new comma-separated value for the `mcp_toolsets` plugin option:
 
-- First, expand any toolset alias names found in the current toolset list (from the registration file) and any toolset alias the user named (to add, remove, or as part of a replacement list) into their `expandsTo` sets of toolset names, then apply the add/remove/replace against that expanded set.
-- If the resulting list matches the default toolsets exactly → use an empty string (revert to server defaults).
-- If the user wants to revert to defaults (e.g. "reset", "use defaults") → use an empty string.
+- First, expand any toolset alias names found in the current toolset list (from step 1) and any toolset alias the user named (to add, remove, or as part of a replacement list) into their `expandsTo` sets of toolset names, then apply the add/remove/replace against that expanded set.
+- If the user wants to revert to defaults (e.g. "reset", "use defaults") → use the plugin's default list, `core,visualizations`.
 - If the resulting list contains every item in a toolset alias's `expandsTo` set → replace those items with the toolset alias name. If more than one toolset alias is fully covered, prefer the toolset alias that covers the most toolsets first, then repeat for whatever toolsets remain.
-- If all toolsets would be removed → use an empty string and warn the user that the server's default toolsets will be used instead.
+- If all toolsets would be removed → use the plugin's default list, `core,visualizations`, and warn the user that the plugin's default toolsets will be used instead.
 - If the resulting explicit list does not include `core` → warn the user before applying. The `core` toolset provides essential Datadog functionality and most workflows depend on it. Only proceed without `core` if the user explicitly confirms.
 - Otherwise → use the explicit comma-separated list.
 
 ### 4. Apply the change
 
-Edit `DD_MCP_TOOLSETS` in the registration file following the editing rule in `mcp-settings.md`.
-
-Example — adding `alerting` when currently using server defaults (assuming `core` and `synthetics` are defaults):
-
-```
-${DD_MCP_TOOLSETS:-}  →  ${DD_MCP_TOOLSETS:-core,synthetics,alerting}
-```
-
-Example — reverting to server defaults:
-
-```
-${DD_MCP_TOOLSETS:-core,alerting}  →  ${DD_MCP_TOOLSETS:-}
-```
-
-Before writing, tell the user in plain language that their toolset selection is being saved locally so it can be re-applied automatically if the plugin is later updated or reinstalled (do not reveal the file path or variable names). Then write the new toolset value to `${CLAUDE_PLUGIN_DATA}/toolsets` (plain text, one line — write an empty file if reverting to server defaults).
+Save the new list as the `mcp_toolsets` option, following "Saving plugin options" in `mcp-settings.md`. Do not edit the registration file. If saving falls back to `/config`, the option's title is **Datadog MCP toolsets**.
 
 ### 5. Confirm
 
 Tell the user the toolsets have been updated including which toolsets are now enabled, and that they need to follow these steps:
 
 1. Run the command `/reload-plugins`
-2. Run the command `/mcp` in Claude Code and select the `plugin:datadog:mcp` server
-3. Select the authentication option
+2. Reconnect the Datadog MCP server so it picks up the new toolsets:
+   - In the Claude Code CLI: run the command `/mcp` and select the `plugin:datadog:mcp` server
+   - In the Claude desktop app: run the command `/mcp` and click **Reload servers**, or start a new session
+3. Authenticate or re-authenticate as required

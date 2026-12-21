@@ -33,6 +33,16 @@ json_set() {
   fi
 }
 
+# Like json_set, but VALUE is plain text that must be JSON-encoded as a string.
+json_set_string() {
+  local encoded
+  encoded=$(json_build_object value "$3") || return 1
+  # Strip the single-field object wrapper, keeping the JSON-encoded string intact.
+  encoded="${encoded#*:}"
+  encoded="${encoded%\}}"
+  json_set "$1" "$2" "$encoded"
+}
+
 # Like json_set, but VALUE may be large (a recovered spill file, up to
 # forward.sh's size cap) rather than a small string. On jq, it's passed via a
 # temp file with --slurpfile instead of --argjson, so it never has to fit
@@ -57,6 +67,53 @@ json_set_large() {
     [[ $status -eq 0 ]] || return 2
   elif command -v plutil &>/dev/null; then
     printf '%s' "$object" | plutil -replace "$key" -json "$value" -o - - 2>/dev/null || return 2
+  else
+    return 1
+  fi
+}
+
+# Read the JSON on stdin and print the scalar at a keypath (one component per
+# argument). Prints nothing when the path is absent or not a scalar.
+#   0: ok           1: no JSON engine           2: malformed JSON
+json_get() {
+  local json; json=$(cat)
+  if command -v jq &>/dev/null; then
+    # `?` treats a bad index as absent; a parse failure still trips `|| return 2`.
+    jq -r 'getpath($ARGS.positional)? // empty' --args "$@" <<< "$json" 2>/dev/null || return 2
+  elif command -v plutil &>/dev/null; then
+    # `plutil -lint` misreads a JSON object as an OpenStep plist; convert to validate.
+    plutil -convert json -o /dev/null - <<< "$json" &>/dev/null || return 2
+    # Only print on success: a missing key must yield nothing. Some plutil
+    # versions write the "no value at key path" error to stdout, so piping its
+    # output straight through would leak that text as a bogus value.
+    local IFS=. value
+    if value=$(plutil -extract "$*" raw -o - - <<< "$json" 2>/dev/null); then
+      printf '%s' "$value"
+    fi
+  else
+    return 1
+  fi
+}
+
+# Read the JSON on stdin and print the JSON type ("array"/"object"/"string"/…)
+# at a keypath. Prints nothing when the path is absent.
+#   0: ok           1: no JSON engine           2: malformed JSON
+json_type() {
+  local json; json=$(cat)
+  if command -v jq &>/dev/null; then
+    jq -r 'getpath($ARGS.positional)? | type' --args "$@" <<< "$json" 2>/dev/null || return 2
+  elif command -v plutil &>/dev/null; then
+    plutil -convert json -o /dev/null - <<< "$json" &>/dev/null || return 2
+    local IFS=. out
+    if out=$(plutil -extract "$*" json -o - - <<< "$json" 2>/dev/null); then
+      case "$out" in
+        \[*) printf array ;;
+        \{*) printf object ;;
+        *)   printf other ;;
+      esac
+    elif plutil -extract "$*" raw -o - - <<< "$json" &>/dev/null; then
+      printf string
+    fi
   else
     return 1
   fi

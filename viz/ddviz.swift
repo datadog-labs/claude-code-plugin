@@ -27,7 +27,7 @@ import WebKit
 struct Config {
 
   static let appName = "ddviz"
-  static let appVersion = "0.7.19"
+  static let appVersion = "0.8.1"
   static let pluginId = "claude-code-plugin"
   static let defaultWindowWidth = 610.0
   static let defaultWindowHeight = 400.0
@@ -64,6 +64,9 @@ struct Config {
   let appVersion: String
   let pluginId: String
   let debug: Bool
+  /// Test run (`DDVIZ_TEST=1`): appends `ddviz-test` to the WebView user agent so
+  /// the embedded app can tag its telemetry as test traffic.
+  let isTest: Bool
   /// Run the WebView without showing the panel (screenshot capture).
   let headless: Bool
   /// Data directory for runtime artifacts (log file, socket, lock).
@@ -90,12 +93,14 @@ struct Config {
   /// and is always nil when ``parentPID`` is.
   let parentBundleId: String?
   let panelPosition: PanelPosition
-  let presentation: Presentation
+  let hostPresentation: Presentation
+  var presentation: Presentation { headless ? .headless : hostPresentation }
   /// Transport selected via `DDVIZ_IPC`.
   let ipcMode: IPCMode
-  /// PID of the parent process (Claude Code) passed via `DDVIZ_PARENT_PID`.
-  /// When set, ddviz terminates once this process exits.
+  /// Hook process passed via `DDVIZ_PARENT_PID`; Codex backends resolve to their connected CLIs.
   let parentPID: pid_t?
+  /// Codex hooks can run in a persistent backend; its connected terminal clients own the panel.
+  let parentIsCodex: Bool
   /// Debug only: let ``VizPanel/reveal(source:)`` run while headless, so panel intent is
   /// observable without pixels. The window stays invisible — `animateAlpha` is a
   /// no-op under `headless`.
@@ -106,6 +111,7 @@ struct Config {
   static func resolve() -> Config {
     let debug = env("DDVIZ_DEBUG") == "1"
     let headless = env("DDVIZ_HEADLESS") == "1"
+    let isTest = env("DDVIZ_TEST") == "1"
     // Mirrors the shell hooks' fallback (forward.sh, status.sh, enable.sh,
     // disable.sh all default to $HOME/.ddviz) so the daemon and the shell-side
     // enable/disable/status checks always agree on the marker file's location.
@@ -113,16 +119,11 @@ struct Config {
     let rootDir = URL(fileURLWithPath: CommandLine.arguments[0])
       .deletingLastPathComponent().path
 
-    // Headless never presents anything, whatever the host declares.
-    let presentation: Presentation
-    if headless {
-      presentation = .headless
-    } else {
-      switch env("DDVIZ_OPEN") {
-      case nil, "automatic": presentation = .automatic(menubar: env("DDVIZ_MENUBAR_CONTEXT") == "1")
-      case "on-demand": presentation = .onDemand
-      case let other?: fatalError("DDVIZ_OPEN must be 'automatic' or 'on-demand', got '\(other)'")
-      }
+    let hostPresentation: Presentation
+    switch env("DDVIZ_OPEN") {
+    case nil, "automatic": hostPresentation = .automatic(menubar: env("DDVIZ_MENUBAR_CONTEXT") == "1")
+    case "on-demand": hostPresentation = .onDemand
+    case let other?: fatalError("DDVIZ_OPEN must be 'automatic' or 'on-demand', got '\(other)'")
     }
 
     let ipcMode: IPCMode
@@ -188,6 +189,7 @@ struct Config {
       appVersion: appVersion,
       pluginId: pluginId,
       debug: debug,
+      isTest: isTest,
       headless: headless,
       dataDir: dataDir,
       rootDir: rootDir,
@@ -201,9 +203,10 @@ struct Config {
       jsHandlerName: jsHandlerName,
       parentBundleId: parentBundleId,
       panelPosition: panelPosition,
-      presentation: presentation,
+      hostPresentation: hostPresentation,
       ipcMode: ipcMode,
       parentPID: parentPID,
+      parentIsCodex: env("DDVIZ_PARENT_KIND") == "codex",
       debugHeadlessReveal: debugHeadlessReveal
     )
   }
@@ -216,6 +219,10 @@ struct Config {
   /// Path for the UDS socket. Only meaningful for hooks-based adapters.
   var socketPath: URL {
     URL(fileURLWithPath: dataDir).appendingPathComponent("ddviz.sock")
+  }
+
+  var disabledMarkerPath: String {
+    URL(fileURLWithPath: dataDir).appendingPathComponent("DDVIZ_DISABLED").path
   }
 
   /// Resolve an asset path relative to the `assets/` directory next to the binary.
@@ -476,6 +483,9 @@ enum InboundMessage {
   /// A client session ended. Includes the session id so the app can
   /// track active sessions and terminate when none remain.
   case sessionEnd(sessionId: String)
+
+  /// Resolve the terminal clients of a Codex hook process before registering panel ownership.
+  case codexParent(pid: pid_t)
 
   /// An inbound tool result (hook payload wrapped as a JSON-RPC notification,
   /// or a visualization notification from the parent process).
@@ -781,7 +791,9 @@ class IPCHooksAdapter: IPCAdapter {
     }
 
     let sessionId = dict["session_id"] as? String
-    let parentPID = (dict["ddviz_parent_pid"] as? NSNumber).map { pid_t($0.intValue) }
+    let hookPID = (dict["ddviz_parent_pid"] as? NSNumber).map { pid_t($0.intValue) }
+    let isCodex = dict["ddviz_parent_kind"] as? String == "codex"
+    let parentPID = isCodex ? nil : hookPID
     let hookEvent = dict["hook_event_name"] as? String
     let wrapped: [String: Any]
     switch hookEvent {
@@ -800,46 +812,69 @@ class IPCHooksAdapter: IPCAdapter {
       return [.toolResult(sessionId: sessionId, parentPID: parentPID, payload: JsonRpc.validate(wrapped)!)]
     case "PostToolUse":
       let response = dict["tool_response"]
-      var structuredContent: Any
+      let decodedResponse: Any
       if let responseStr = response as? String,
          let parsed = try? JSONSerialization.jsonObject(
            with: Data(responseStr.utf8))
       {
-        structuredContent = parsed
+        decodedResponse = parsed
       } else {
-        structuredContent = response ?? [:]
+        decodedResponse = response ?? [:]
       }
-      var content: Any = [["type": "text", "text": ""]]
-      if let dict = structuredContent as? [String: Any] {
-        if let originalContent = dict["content"] {
-          content = originalContent
-        }
-        if let nested = dict["structuredContent"] {
-          structuredContent = nested
-        }
+      var params: [String: Any]
+      if let result = decodedResponse as? [String: Any],
+         result["content"] is [Any] || result["structuredContent"] != nil
+      {
+        // Codex supplies the full MCP result, including resource metadata and errors.
+        params = result
+        if params["content"] == nil { params["content"] = [["type": "text", "text": ""]] }
+      } else {
+        // Claude Code supplies structuredContent directly, sometimes JSON-encoded.
+        params = ["content": [["type": "text", "text": ""]], "structuredContent": decodedResponse]
       }
 
+      let parts = (dict["tool_name"] as? String)?.components(separatedBy: "__") ?? []
+      let toolName = parts.dropFirst(2).joined(separator: "__")
+      // Restore Show UI metadata carried through Claude Code's structured-only hook.
+      if parts.first == "mcp", toolName == "show_ui",
+         var structuredDict = params["structuredContent"] as? [String: Any],
+         let showUIMeta = structuredDict.removeValue(forKey: "__datadog_show_ui")
+      {
+        params["structuredContent"] = structuredDict
+        var meta = params["_meta"] as? [String: Any] ?? [:]
+        if meta["datadog/show_ui"] == nil { meta["datadog/show_ui"] = showUIMeta }
+        params["_meta"] = meta
+      }
       wrapped = [
         "jsonrpc": "2.0",
         "method": "ui/notifications/tool-result",
-        "params": [
-          "content": content,
-          "structuredContent": structuredContent,
-        ],
+        "params": params,
       ]
 
       var messages: [InboundMessage] = []
-      let parts = (dict["tool_name"] as? String)?.components(separatedBy: "__") ?? []
-      let toolName = parts.dropFirst(2).joined(separator: "__")
+      if isCodex, let pid = hookPID { messages.append(.codexParent(pid: pid)) }
       if parts.count >= 3, parts[0] == "mcp", !toolName.isEmpty {
-        let toolInfo: [String: Any] = [
+        var toolInfo: [String: Any] = [
+          "tool": ["name": toolName, "inputSchema": ["type": "object"]]
+        ]
+        if let toolUseId = dict["tool_use_id"] as? String {
+          toolInfo["id"] = toolUseId
+        }
+        let context: [String: Any] = [
           "jsonrpc": "2.0",
           "method": "ui/notifications/host-context-changed",
-          "params": [
-            "toolInfo": ["tool": ["name": toolName, "inputSchema": ["type": "object"]]]
-          ],
+          "params": ["toolInfo": toolInfo],
         ]
-        messages.append(.opaque(sessionId: sessionId, payload: JsonRpc.validate(toolInfo)!))
+        messages.append(.opaque(sessionId: sessionId, payload: JsonRpc.validate(context)!))
+      }
+
+      if let arguments = dict["tool_input"] as? [String: Any] {
+        let toolInput: [String: Any] = [
+          "jsonrpc": "2.0",
+          "method": "ui/notifications/tool-input",
+          "params": ["arguments": arguments],
+        ]
+        messages.append(.opaque(sessionId: sessionId, payload: JsonRpc.validate(toolInput)!))
       }
 
       // Deliver the visualization data, then reveal the panel.
@@ -1138,7 +1173,8 @@ enum WebViewBridge {
     let wkConfig = WKWebViewConfiguration()
     wkConfig.websiteDataStore = .nonPersistent()
     wkConfig.userContentController.add(messageHandler, name: config.jsHandlerName)
-    wkConfig.applicationNameForUserAgent = "\(config.appName)/\(config.appVersion) (\(config.pluginId))"
+    wkConfig.applicationNameForUserAgent =
+      "\(config.appName)/\(config.appVersion) (\(config.pluginId))" + (config.isTest ? " ddviz-test" : "")
 
     let webView = WKWebView(frame: frame, configuration: wkConfig)
     webView.autoresizingMask = [.width, .height]
@@ -1166,6 +1202,8 @@ enum WebViewBridge {
       values: [
         ("FRAME_SRC", config.frameSrc),
         ("DEBUG", config.debug ? "true" : "false"),
+        ("HEADLESS", config.headless ? "true" : "false"),
+        ("ON_DEMAND", config.hostPresentation == .onDemand ? "true" : "false"),
         ("CSP_FRAME_SRC", config.cspFrameSrc),
         ("TRUSTED_DOMAIN_SUFFIXES", jsonArray(config.trustedDomainSuffixes)),
         ("CSP_NONCE", config.cspNonce),
@@ -1209,12 +1247,71 @@ enum PanelPosition {
   case centeredOnParent
 }
 
+private enum CodexClients {
+  struct ProcessIdentity: Equatable {
+    let seconds: UInt64
+    let microseconds: UInt64
+  }
+
+  static func info(_ pid: pid_t) -> proc_bsdinfo? {
+    var info = proc_bsdinfo()
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.stride))
+      == MemoryLayout<proc_bsdinfo>.stride, info.pbi_status != SZOMB else { return nil }
+    return info
+  }
+
+  static func identity(_ pid: pid_t) -> ProcessIdentity? {
+    info(pid).map { ProcessIdentity(seconds: $0.pbi_start_tvsec, microseconds: $0.pbi_start_tvusec) }
+  }
+
+  static func isCLI(_ pid: pid_t) -> Bool {
+    guard let info = info(pid), info.e_tdev != UInt32.max else { return false }
+    var name = [CChar](repeating: 0, count: 1024)
+    guard proc_name(pid, &name, UInt32(name.count)) > 0 else { return false }
+    return ["codex", "codex-aarch64-apple-darwin", "codex-x86_64-apple-darwin"]
+      .contains(String(cString: name))
+  }
+
+  // macOS exposes opaque Unix socket IDs and peer IDs; match them without reading socket traffic.
+  private static func sockets(_ pid: pid_t) -> [(id: UInt64, peer: UInt64)] {
+    let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+    guard bytes > 0 else { return [] }
+    var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(bytes) / MemoryLayout<proc_fdinfo>.stride + 16)
+    let count = fds.withUnsafeMutableBytes {
+      proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+    }
+    guard count > 0 else { return [] }
+    return fds.prefix(Int(count) / MemoryLayout<proc_fdinfo>.stride).compactMap { fd in
+      guard fd.proc_fdtype == PROX_FDTYPE_SOCKET else { return nil }
+      var socket = socket_fdinfo()
+      guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &socket, Int32(MemoryLayout<socket_fdinfo>.stride))
+        == MemoryLayout<socket_fdinfo>.stride, socket.psi.soi_kind == SOCKINFO_UN else { return nil }
+      return (socket.psi.soi_so, socket.psi.soi_proto.pri_un.unsi_conn_so)
+    }
+  }
+
+  static func connected(to backend: pid_t) -> [pid_t] {
+    let serverSockets = Set(sockets(backend).map(\.id))
+    guard !serverSockets.isEmpty else { return [] }
+    let bytes = proc_listpids(UInt32(PROC_UID_ONLY), getuid(), nil, 0)
+    guard bytes > 0 else { return [] }
+    var pids = [pid_t](repeating: 0, count: Int(bytes) / MemoryLayout<pid_t>.stride + 128)
+    let count = pids.withUnsafeMutableBytes {
+      proc_listpids(UInt32(PROC_UID_ONLY), getuid(), $0.baseAddress, Int32($0.count))
+    }
+    guard count > 0 else { return [] }
+    return pids.prefix(Int(count) / MemoryLayout<pid_t>.stride).filter { pid in
+      pid != backend && isCLI(pid) && sockets(pid).contains { $0.peer != 0 && serverSockets.contains($0.peer) }
+    }
+  }
+}
+
 /// Tracks parent application state and parent process liveness. Consolidates
 /// all "should ddviz stay alive?" logic:
 ///
 /// - **App activation** (NSWorkspace) — drives the automatic presentation's
 ///   visibility; the on-demand presentation ignores it (the user owns visibility).
-/// - **Process liveness** (kqueue) — watches each parent (Claude Code) PID;
+/// - **Process liveness** (kqueue) — watches each owning CLI PID;
 ///   when the last watched PID exits (including `kill -9`), fires `onShouldTerminate`.
 ///
 /// Each session's parent app is the GUI app containing its terminal. They
@@ -1346,6 +1443,33 @@ class ParentAppTracker {
 
   private var pidSources: [pid_t: DispatchSourceProcess] = [:]
   private let pidQueue = DispatchQueue(label: "ParentAppTracker.pid")
+  private var codexBackends: [pid_t: CodexClients.ProcessIdentity] = [:]
+
+  func watchCodexClients(of pid: pid_t) {
+    pidQueue.sync {
+      if CodexClients.isCLI(pid) {
+        // With --no-daemon the hook already belongs to the terminal CLI.
+        watchPIDOnQueue(pid)
+      } else if let identity = CodexClients.identity(pid) {
+        codexBackends[pid] = identity
+        refreshCodexClients()
+      }
+      terminateIfNoneWatched()
+    }
+  }
+
+  private func refreshCodexClients(excluding exitedPID: pid_t? = nil) {
+    for (backend, identity) in codexBackends {
+      // A recycled PID must not make an unrelated backend an owner of this panel.
+      guard CodexClients.identity(backend) == identity else {
+        codexBackends.removeValue(forKey: backend)
+        continue
+      }
+      for pid in CodexClients.connected(to: backend) where pid != exitedPID {
+        watchPIDOnQueue(pid)
+      }
+    }
+  }
 
   /// Watch a parent (Claude Code) process. The daemon lives as long as any
   /// watched process is alive and terminates once the last one exits — including
@@ -1355,33 +1479,42 @@ class ParentAppTracker {
   func watchPID(_ pid: pid_t) {
     guard pid > 0 else { return }
     pidQueue.sync {
-      guard pidSources[pid] == nil else { return }
-      guard kill(pid, 0) == 0 else {
-        log.info("PID \(pid) already dead, not watching")
-        terminateIfNoneWatched()
-        return
-      }
-      let source = DispatchSource.makeProcessSource(
-        identifier: pid, eventMask: .exit, queue: pidQueue)
-      source.setEventHandler { [weak self] in
-        guard let self else { return }
-        source.cancel()
-        self.pidSources.removeValue(forKey: pid)
-        self.log.info("PID \(pid) exited (remaining: \(self.pidSources.count))")
-        DispatchQueue.main.async { [weak self] in self?.unregisterParentApp(for: pid) }
-        self.terminateIfNoneWatched()
-      }
-      pidSources[pid] = source
-      source.resume()
-      log.info("Watching PID \(pid) (total: \(pidSources.count))")
-      DispatchQueue.main.async { [weak self] in self?.registerParentApp(for: pid) }
+      watchPIDOnQueue(pid)
+      terminateIfNoneWatched()
     }
+  }
+
+  private func watchPIDOnQueue(_ pid: pid_t) {
+    guard pidSources[pid] == nil else { return }
+    guard kill(pid, 0) == 0 else {
+      log.info("PID \(pid) already dead, not watching")
+      return
+    }
+    let source = DispatchSource.makeProcessSource(
+      identifier: pid, eventMask: .exit, queue: pidQueue)
+    source.setEventHandler { [weak self] in
+      guard let self else { return }
+      source.cancel()
+      self.pidSources.removeValue(forKey: pid)
+      self.log.info("PID \(pid) exited (remaining: \(self.pidSources.count))")
+      DispatchQueue.main.async { [weak self] in self?.unregisterParentApp(for: pid) }
+      // Another CLI may have connected since the last tool result, without emitting a hook yet.
+      self.refreshCodexClients(excluding: pid)
+      self.terminateIfNoneWatched()
+    }
+    pidSources[pid] = source
+    source.resume()
+    log.info("Watching PID \(pid) (total: \(pidSources.count))")
+    DispatchQueue.main.async { [weak self] in self?.registerParentApp(for: pid) }
   }
 
   /// Terminate once no watched process remains. Must run on `pidQueue`.
   private func terminateIfNoneWatched() {
     guard pidSources.isEmpty else { return }
-    DispatchQueue.main.async { [weak self] in self?.onShouldTerminate?("all watched processes exited") }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.pidQueue.sync(execute: { self.pidSources.isEmpty }) else { return }
+      self.onShouldTerminate?("all watched processes exited")
+    }
   }
 
   private func stopPIDWatching() {
@@ -1479,13 +1612,8 @@ protocol PanelPolicy {
   var ownsMainMenu: Bool { get }
   /// A menubar status item is installed once the WebView is ready.
   var hasStatusItem: Bool { get }
-  /// The status item opens a context menu on secondary click.
-  var statusItemHasMenu: Bool { get }
   /// A frontmost-app change can demote a pinned panel back to sticky.
   var releasesPinOnAppSwitch: Bool { get }
-
-  /// Primary click on the status item.
-  func statusItemPrimaryClick(_ panel: VizPanel?)
 
   /// The panel's desired appearance from its current state.
   func desiredAppearance(
@@ -1510,7 +1638,6 @@ struct AutomaticPanelPolicy: PanelPolicy {
   let joinsAllSpaces = false
   let ownsMainMenu: Bool
   let hasStatusItem: Bool
-  let statusItemHasMenu = true
   let releasesPinOnAppSwitch = true
   /// Idle panels mostly covered by parent windows dim so they don't fight the
   /// terminal for attention.
@@ -1538,10 +1665,6 @@ struct AutomaticPanelPolicy: PanelPolicy {
   func idleAlpha(overlap: CGFloat, freshlyRevealed: Bool) -> CGFloat {
     freshlyRevealed || overlap < readableOverlapRatio ? 1 : idleDimmedAlpha
   }
-
-  func statusItemPrimaryClick(_ panel: VizPanel?) {
-    panel?.userToggle(pinned: true, source: .menubar)
-  }
 }
 
 /// The user opens and closes the panel; while shown, it stays pinned on top
@@ -1549,8 +1672,7 @@ struct AutomaticPanelPolicy: PanelPolicy {
 struct OnDemandPanelPolicy: PanelPolicy {
   let joinsAllSpaces = true
   let ownsMainMenu = false
-  let hasStatusItem = true
-  let statusItemHasMenu = false
+  let hasStatusItem = false
   let releasesPinOnAppSwitch = false
 
   // Hidden or fully visible: `UserIntent` collapses to "dismissed or not" —
@@ -1559,10 +1681,6 @@ struct OnDemandPanelPolicy: PanelPolicy {
     intent: UserIntent, parentActive: Bool, isKey: Bool, mouseInside: Bool
   ) -> PanelAppearance {
     intent == .dismissed ? .hidden : .active
-  }
-
-  func statusItemPrimaryClick(_ panel: VizPanel?) {
-    panel?.revealFocused(source: .menubar)
   }
 }
 
@@ -1980,8 +2098,7 @@ class VizPanel: NSPanel, WKNavigationDelegate, WKScriptMessageHandler {
 
   func reveal(source: TriggerSource) {
     guard !config.headless || config.debugHeadlessReveal else { return }
-    // Count only actual openings: reveal also re-affirms an already-shown
-    // panel (e.g. an icon click while visible).
+    // Count only actual openings: reveal also re-affirms an already-shown panel.
     if currentAppearance == .hidden {
       emitTelemetryEvent(
         event: "open", status: "info",
@@ -1996,19 +2113,6 @@ class VizPanel: NSPanel, WKNavigationDelegate, WKScriptMessageHandler {
     updateAppearance(freshlyRevealed: true)
     let screenName = screen?.localizedName ?? "none"
     log.info("reveal: frame=\(Int(frame.origin.x)),\(Int(frame.origin.y)) size=\(Int(frame.width))x\(Int(frame.height)) screen=\(screenName)")
-  }
-
-  /// Show the panel and make it the key window. User-initiated opens (the
-  /// host shortcut, the menubar icon) focus the panel so Escape and Cmd+W work
-  /// immediately; content-driven shows must not steal focus from wherever
-  /// the user is working.
-  func revealFocused(source: TriggerSource) {
-    // Already visible: bring it to the front instead of no-op.
-    if currentAppearance != .hidden {
-      makeKeyAndOrderFront(nil)
-    }
-    grabFocusOnNextShow = true
-    reveal(source: source)
   }
 
   func userClose(source: TriggerSource) {
@@ -2312,6 +2416,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   private var parentTracker: ParentAppTracker?
   private var statusItem: NSStatusItem?
   private var contextMenu: NSMenu?
+  private var initializationDeadline: DispatchWorkItem?
+  private var preferenceWatcher: DispatchSourceFileSystemObject?
 
   init(config: Config, log: Log, adapter: IPCAdapter) {
     self.config = config
@@ -2325,7 +2431,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let log = self.log.scoped("GUI")
 
     let tracker = ParentAppTracker(
-      parentBundleId: config.parentBundleId, parentPID: config.parentPID,
+      parentBundleId: config.parentIsCodex ? nil : config.parentBundleId,
+      parentPID: config.parentIsCodex ? nil : config.parentPID,
       log: self.log.scoped("Parent"))
     parentTracker = tracker
 
@@ -2348,9 +2455,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     if policy.ownsMainMenu {
       setupMainMenu()
     }
-    if policy.hasStatusItem {
-      vizPanel.onInitialized = { [weak self] in
-        guard let self, self.statusItem == nil else { return }
+    vizPanel.onInitialized = { [weak self] in
+      guard let self else { return }
+      self.initializationDeadline?.cancel()
+      self.initializationDeadline = nil
+      if self.config.ipcMode == .hooks {
+        // A listening socket alone does not mean the chart UI can receive data yet.
+        try? "\(getpid())".write(
+          toFile: self.config.socketPath.path + ".ready", atomically: true, encoding: .utf8)
+      }
+      if self.policy.hasStatusItem, self.statusItem == nil {
         self.setupStatusBar()
       }
     }
@@ -2374,7 +2488,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     if let pid = config.parentPID {
-      tracker.watchPID(pid)
+      if config.parentIsCodex {
+        tracker.watchCodexClients(of: pid)
+      } else {
+        tracker.watchPID(pid)
+      }
+    }
+
+    // Enforce the startup deadline even when WebView JavaScript is not running.
+    let deadline = DispatchWorkItem { [weak self] in
+      guard let self, self.panel?.isFrameReady == false else { return }
+      log.info("MCP app did not initialize within 15 seconds; terminating viewer")
+      NSApp.terminate(nil)
+    }
+    initializationDeadline = deadline
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: deadline)
+
+    if config.ipcMode == .hooks, case .automatic = config.hostPresentation {
+      watchDisabledPreference()
     }
 
     log.info("AppDelegate ready")
@@ -2384,11 +2515,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
+  // A sandboxed skill can save the preference without being able to reach the shutdown socket.
+  private func watchDisabledPreference() {
+    let fd = Darwin.open(config.dataDir, O_EVTONLY | O_CLOEXEC)
+    guard fd >= 0 else {
+      log.info("Cannot watch DDViz preferences: \(String(cString: strerror(errno)))")
+      return
+    }
+    let watcher = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
+    let stopIfDisabled = { [weak self] in
+      guard let self, FileManager.default.fileExists(atPath: self.config.disabledMarkerPath) else { return }
+      self.log.info("DDViz disabled by saved preference; terminating viewer")
+      NSApp.terminate(nil)
+    }
+    // Registration also covers a disable that arrived while the viewer was starting.
+    watcher.setRegistrationHandler(handler: stopIfDisabled)
+    watcher.setEventHandler(handler: stopIfDisabled)
+    watcher.setCancelHandler { Darwin.close(fd) }
+    preferenceWatcher = watcher
+    watcher.resume()
+  }
+
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     false
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    preferenceWatcher?.cancel()
+    initializationDeadline?.cancel()
+    initializationDeadline = nil
+    if config.ipcMode == .hooks {
+      try? FileManager.default.removeItem(atPath: config.socketPath.path + ".ready")
+    }
     adapter.stop()
   }
 
@@ -2463,6 +2621,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     case .sessionEnd:
       break  // Lifecycle is driven by parent-PID exit; SessionEnd is advisory.
 
+    case .codexParent(let pid):
+      parentTracker?.watchCodexClients(of: pid)
+
     case .toolResult(_, let parentPID, let payload):
       if let parentPID { parentTracker?.watchPID(parentPID) }
       panel?.sendPayload(payload)
@@ -2524,9 +2685,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     button.target = self
     button.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-    // The on-demand icon has no menu: any click shows the panel.
-    guard policy.statusItemHasMenu else { return }
-
     let menu = NSMenu()
     menu.addItem(
       NSMenuItem(
@@ -2548,7 +2706,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   /// Writes the persistent opt-out marker (mirrors `/ddviz disable`'s disable.sh), then terminates.
   func disable(emitter: String) {
     // dataDir already exists: the daemon can't be running without having created it at lock-acquisition.
-    let markerPath = URL(fileURLWithPath: config.dataDir).appendingPathComponent("DDVIZ_DISABLED").path
+    let markerPath = config.disabledMarkerPath
     let wrote = FileManager.default.createFile(atPath: markerPath, contents: nil)
     log.scoped("GUI").info(wrote ? "Wrote disable marker at \(markerPath)" : "FAILED to write disable marker at \(markerPath)")
 
@@ -2578,10 +2736,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     } else {
       isSecondaryClick = false
     }
-    if isSecondaryClick && policy.statusItemHasMenu {
+    if isSecondaryClick {
       showContextMenu()
     } else {
-      policy.statusItemPrimaryClick(panel)
+      panel?.userToggle(pinned: true, source: .menubar)
     }
   }
 
@@ -2660,6 +2818,7 @@ enum Main {
       return false
     }
     lockFD = fd
+    try? FileManager.default.removeItem(atPath: config.socketPath.path + ".ready")
     try? "\(getpid())".write(toFile: config.socketPath.path + ".pid", atomically: true, encoding: .utf8)
     return true
   }

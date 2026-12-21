@@ -2,13 +2,13 @@
   "mcpServers": {
     "mcp": {
       "type": "http",
-      "url": "https://${DD_MCP_DOMAIN:-not-setup}/v1/mcp",
+      "url": "https://${DD_MCP_DOMAIN:-${user_config.mcp_domain}}/v1/mcp",
       "headers": {
-        "DD_API_KEY": "${DD_API_KEY:-}",
-        "DD_APPLICATION_KEY": "${DD_APPLICATION_KEY:-}",
+        "dd-api-key": "${DD_API_KEY:-}",
+        "dd-application-key": "${DD_APPLICATION_KEY:-}",
         "X-Datadog-MCP-Referrer-Name": "claude-code-plugin",
-        "X-Datadog-MCP-Referrer-Version": "0.7.19",
-        "X-Datadog-MCP-Toolsets": "${DD_MCP_TOOLSETS:-core,visualizations}"
+        "X-Datadog-MCP-Referrer-Version": "0.8.1",
+        "X-Datadog-MCP-Toolsets": "${DD_MCP_TOOLSETS:-${user_config.mcp_toolsets}}"
       }
     }
   }
