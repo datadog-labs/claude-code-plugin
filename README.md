@@ -4,8 +4,8 @@ Query your Datadog data directly from Claude Code using natural language. Ask ab
 
 ## What you need
 
-- A [Datadog](https://www.datadoghq.com/) account
-- [Claude Code](https://code.claude.com/docs) (v2.1.30+)
+- A [Datadog](https://www.datadoghq.com/) account with the [required permissions](https://docs.datadoghq.com/mcp_server/setup/#required-permissions)
+- [Claude Code](https://code.claude.com/docs) (v2.1.271+)
 
 ## Getting started
 
@@ -19,9 +19,9 @@ Start Claude Code, install the plugin from the official marketplace:
 
 > _**Auto-update**: Enable auto-update so Claude Code notifies when an update is available. Run `/plugin`, select the `Marketplaces` tab, select `claude-plugins-official`, then select `Enable auto-update`._
 
-Before you can start querying your Datadog data, you’ll need to connect the plugin to Datadog using your account. The setup process will guide you in selecting the correct Datadog MCP domain. After setup, follow the instructions shown in Claude Code.
+When you enable the plugin, Claude Code asks you to choose your [Datadog site](https://docs.datadoghq.com/getting_started/site/). You can change it later with the **Datadog site** option in `/config`.
 
-> You can manually trigger setup by running the `/ddsetup` command.
+Then connect the plugin to your Datadog account: run `/mcp`, select the `plugin:datadog:mcp` server, and select the authentication option.
 
 ## Using the plugin
 
@@ -45,17 +45,20 @@ List my dashboards
 
 ## Can't connect?
 
-**Never connected before?** Run the `/ddsetup` command. It will help you provide the correct Datadog MCP domain and set up the MCP server.
-
-**Was working before but stopped?** Run the `/ddconfig` command. It will check your site, authentication status, and network access to help diagnose the issue.
+1. Run `/config` and check that the **Datadog site** option for the Datadog plugin matches your [Datadog site](https://docs.datadoghq.com/getting_started/site/). If you change it, run `/reload-plugins`.
+2. Run `/mcp`. In the Claude desktop app, if you changed the site, click **Reload servers** first. Then select the `plugin:datadog:mcp` server and authenticate. To switch to a different Datadog organization, select **Clear authentication** first, then authenticate again.
 
 ## Changing settings
 
-The `core` and `visualizations` toolsets are enabled by default. Use `/ddtoolsets` to change your selection.
+The plugin's settings are in `/config`:
 
-The plugin provides a few commands you can run in the agent to manage configuration:
+- **Datadog site** — the Datadog site your account is on
+- **Datadog MCP toolsets** — the toolsets to enable (`core` and `visualizations` by default)
 
-- `/ddconfig` — change your Datadog site or switch organizations
+After changing a setting, run `/reload-plugins`, then reconnect the server so it picks up the change: in the CLI, run `/mcp` and select the `plugin:datadog:mcp` server; in the Claude desktop app, run `/mcp` and click **Reload servers**, or start a new session.
+
+The plugin also provides a few commands you can run in the agent:
+
 - `/ddtoolsets` — enable or disable groups of tools
 - `/ddviz` — enable, disable, or diagnose the visualization panel
 
@@ -63,17 +66,18 @@ The plugin provides a few commands you can run in the agent to manage configurat
 
 ### Environment variable overrides
 
-The plugin uses environment variables with default values in its registration file. You can override these defaults by setting the environment variables directly:
+You can override the plugin's settings by setting these environment variables:
 
 - `DD_MCP_DOMAIN` — overrides the [Datadog MCP domain](https://docs.datadoghq.com/mcp_server/setup/?tab=claudecode#mcp-server-endpoints).
   - for example, `mcp.us3.datadoghq.com`.
-  - if set, the plugin uses this value regardless of what `/ddsetup` or `/ddconfig` configured. Useful for non-standard environments or key authentication.
+  - if set, the plugin uses this value instead of the Datadog site you chose. Useful for non-standard environments or key authentication.
+  - a Datadog site must still be chosen in `/config` before the plugin loads its MCP server. Any site works, because this variable overrides it.
 
 - `DD_MCP_TOOLSETS` — overrides the enabled toolsets.
   - the value can be a single toolset or a comma-separated list of toolsets, for example `all` or `core, apm, error-tracking`.
-  - if set, the plugin uses this value regardless of what `/ddtoolsets` configured.
+  - if set, the plugin uses this value instead of the **Datadog MCP toolsets** setting.
 
-When environment variables are set, `/ddsetup`, `/ddconfig`, and `/ddtoolsets` still edit the default values in the registration file, but those defaults won't take effect until the environment variables are removed.
+When environment variables are set, changes to the plugin's settings (in `/config` or with `/ddtoolsets`) are still saved, but they won't take effect until the environment variables are removed.
 
 ### Token and Key authentication
 
@@ -94,14 +98,26 @@ DD_APPLICATION_KEY=<your-application-key> \
 claude
 ```
 
-When using key authentication, `/ddsetup` is not required — the plugin connects directly.
+When using key authentication, you don't need to authenticate with `/mcp`. You still need to choose a Datadog site once (see `DD_MCP_DOMAIN` above).
 
 ## Good to know
 
 - By default, authentication is handled via OAuth in your browser. Token or key authentication is also [supported](#token-and-key-authentication).
 - No Datadog credentials are sent to the AI model provider.
 - On macOS, visualization tool results can render in a native side panel. Run `/ddviz` to enable, disable, or check its status. Disabling applies to every Claude Code install sharing the default data directory (a dev build with `DDVIZ_DATA_DIR` set is controlled separately). If the panel isn't showing, `/ddviz` also diagnoses why and points you at the fix.
-- When the panel can't render, the plugin sends lightweight telemetry (a failure-reason code only, never your queries or results) so we can spot broken setups. Opt out with `DO_NOT_TRACK` or `DISABLE_TELEMETRY`.
+
+### Visualization panel telemetry
+
+The plugin sends Datadog the following events about how the visualization panel is used and when it runs into problems. These events never include your queries or tool results.
+
+- `enable` and `disable`: you turn the panel on or off.
+- `open` and `close`: the panel opens or is dismissed.
+- `usage`: the plugin forwards a visualization result to the panel. This does not mean it rendered successfully.
+- `skip`: the result has no visualization the panel can display. The event includes a reason code.
+- `bail`: the plugin cannot forward a result to the panel. The event includes a reason code.
+- `status`: a `/ddviz` status check finds a problem that prevents the panel from working. The event includes a reason code.
+
+To turn off all of these events, set either `DO_NOT_TRACK` or `DISABLE_TELEMETRY` to `1` or `true` before starting Claude Code. For example: `DO_NOT_TRACK=1 claude`.
 
 ## Support
 

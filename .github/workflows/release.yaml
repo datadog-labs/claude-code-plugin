@@ -14,11 +14,14 @@ on:
       - 'package.json'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,38 +52,107 @@ jobs:
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "Detected version: ${VERSION} (prerelease=${IS_PRERELEASE})"
 
+  publish:
+    needs: prepare
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Generate dd-octo-sts token
+        id: octo-sts
+        uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
+        with:
+          scope: ${{ github.repository }}
+          policy: self.release
+
       - name: Check if release already exists
         id: check
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
+          # The default shell is `bash -e` without pipefail; without this, a
+          # failed lookup would be masked by wc/tr and read as "no release".
+          set -o pipefail
           # Match on tag_name explicitly (not `gh release view`) so this also
-          # catches draft releases, which have a tag_name but no git tag ref
-          # yet — otherwise every push before the draft is published would
-          # create a duplicate draft for the same version.
-          MATCH=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --paginate \
-            --jq '[.[] | select(.tag_name == env.TAG)] | length')
+          # catches any pre-existing draft release (which has a tag_name but
+          # no git tag ref yet). Uses the dd-octo-sts token (contents: write)
+          # because the Releases API hides drafts from read-only tokens.
+          # With --paginate, --jq runs once per page, so emit one line per
+          # matching release and count lines across all pages (gh rejects
+          # --slurp together with --jq).
+          MATCH=$(gh api "repos/${GH_REPO}/releases?per_page=100" --paginate \
+            --jq '.[] | select(.tag_name == env.TAG) | .tag_name' | wc -l | tr -d ' ')
+          if [ "$MATCH" -gt 0 ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} already exists, skipping"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          # Uses a dd-octo-sts token (not GITHUB_TOKEN) on protected main:
+          # 1. Org tag-protection rulesets block github-actions[bot] from
+          #    creating tags directly, whereas dd-octo-sts[bot] can.
+          # 2. Publishing via a GitHub App token triggers downstream
+          #    `on: release: [published]` workflows (e.g. npm-publish.yaml),
+          #    which GITHUB_TOKEN intentionally suppresses.
+          ARGS=(--repo "${GH_REPO}" --title "${TAG}" --generate-notes --target "${TARGET_SHA}")
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" "${ARGS[@]}"
+
+  draft-preview:
+    needs: prepare
+    if: startsWith(github.ref, 'refs/heads/preview-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check if release already exists
+        id: check
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -o pipefail
+          MATCH=$(gh api "repos/${GH_REPO}/releases?per_page=100" --paginate \
+            --jq '.[] | select(.tag_name == env.TAG) | .tag_name' | wc -l | tr -d ' ')
           if [ "$MATCH" -gt 0 ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "Release ${TAG} already exists (or is already drafted), skipping"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag }}
 
-      - name: Create draft release
+      - name: Create draft preview release
         if: steps.check.outputs.exists == 'false'
-        run: |
-          # Org policy blocks Actions from creating/pushing tags directly, so
-          # we create a draft release instead. GitHub doesn't create the git
-          # tag ref until a human publishes the draft, which is done under
-          # their own (bypass-exempt) identity rather than github-actions[bot].
-          TAG="${{ steps.version.outputs.tag }}"
-          ARGS="--title ${TAG} --generate-notes --draft --target ${{ github.sha }}"
-          if [ "${{ steps.version.outputs.is_prerelease }}" = "true" ]; then
-            ARGS="$ARGS --prerelease"
-          fi
-          gh release create "${TAG}" $ARGS
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          # Preview branches are not branch-protected and may modify workflow
+          # files relative to main (which would require workflows:write to tag
+          # directly), so preview releases stay drafts created with
+          # GITHUB_TOKEN until a human publishes them.
+          ARGS=(--repo "${GH_REPO}" --title "${TAG}" --generate-notes --draft --target "${TARGET_SHA}")
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" "${ARGS[@]}"

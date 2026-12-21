@@ -1,6 +1,6 @@
 {
   "name": "datadog",
-  "version": "0.7.19",
+  "version": "0.8.1",
   "description": "Use Datadog directly in Claude Code through a preconfigured Datadog MCP server. Query logs, metrics, traces, dashboards, and more through natural conversation. This plugin is in preview.",
   "author": {
     "name": "Datadog"
@@ -13,5 +13,28 @@
     "observability",
     "productivity"
   ],
-  "mcpServers": "./.dd_claude-code_mcp.json"
+  "mcpServers": "./.dd_claude-code_mcp.json",
+  "userConfig": {
+    "mcp_domain": {
+      "type": "string",
+      "title": "Datadog site",
+      "description": "MCP domain for your Datadog site. Find your site at https://docs.datadoghq.com/getting_started/site/. The DD_MCP_DOMAIN environment variable, if set, overrides this setting.",
+      "options": [
+        "mcp.datadoghq.com",
+        "mcp.us3.datadoghq.com",
+        "mcp.us5.datadoghq.com",
+        "mcp.datadoghq.eu",
+        "mcp.ap1.datadoghq.com",
+        "mcp.ap2.datadoghq.com",
+        "mcp.uk1.datadoghq.com"
+      ],
+      "required": true
+    },
+    "mcp_toolsets": {
+      "type": "string",
+      "title": "Datadog MCP toolsets",
+      "description": "Comma-separated list of Datadog MCP toolsets to enable, for example core,visualizations. Edit this list directly, or use /ddtoolsets to see the available toolsets and update the setting.",
+      "default": "core,visualizations"
+    }
+  }
 }

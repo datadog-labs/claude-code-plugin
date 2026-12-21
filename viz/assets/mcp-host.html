@@ -58,6 +58,8 @@
       const PROTOCOL_VERSION = '2026-01-26';
 
       const DEBUG = {{DEBUG}};
+      const HEADLESS = {{HEADLESS}};
+      const ON_DEMAND = {{ON_DEMAND}};
       // Bidirectional transport (stdio) gates host capabilities that need a
       // reply path back to the iframe. Unidirectional (hooks) leaves them off.
       const BIDIRECTIONAL = {{BIDIRECTIONAL}};
@@ -170,6 +172,10 @@
       // ── Host Context ──
 
       function getHostContext() {
+          const presentation = {
+              ...(HEADLESS ? { hideChrome: true } : {}),
+              ...(ON_DEMAND ? { hideToolHistory: true } : {}),
+          };
           return {
               ...(toolInfo ? { toolInfo: toolInfo } : {}),
               theme: theme,
@@ -181,11 +187,12 @@
               userAgent: navigator.userAgent,
               safeAreaInsets: {
                 top: 0,
-                left: 16,
-                right: 16,
+                left: HEADLESS ? 0 : 16,
+                right: HEADLESS ? 0 : 16,
                 bottom: 0
               },
               platform: 'desktop',
+              ...(Object.keys(presentation).length > 0 ? { 'datadog/presentation': presentation } : {}),
           };
       }
 
@@ -280,15 +287,9 @@
       window.addEventListener('message', handleMessage);
       debug('MCP Host initialized');
 
-      const INIT_TIMEOUT_MS = 5000;
       frame.addEventListener('error', () => {
           shutdown('Failed to load MCP app: ' + frame.src);
       });
-      setTimeout(() => {
-          if (!isInitialized) {
-              shutdown('MCP app did not initialize within ' + INIT_TIMEOUT_MS + 'ms (' + frame.src + ')');
-          }
-      }, INIT_TIMEOUT_MS);
 
       const resizeObserver = new ResizeObserver(() => {
           if (isInitialized) {

@@ -1,9 +1,9 @@
 {
-  "description": "Datadog visualizations: renders results from the get_widget and visualize_tabular_data tools as live, interactive charts in a native side panel on macOS. Falls back to the sandbox URL when unavailable.",
+  "description": "Datadog visualizations: renders results from get_widget, visualize_tabular_data, and show_ui as live, interactive views in a native side panel on macOS. Falls back to the sandbox URL when unavailable.",
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "^mcp__plugin_datadog_mcp__(get_widget|visualize_tabular_data)$",
+        "matcher": "^mcp__plugin_datadog_mcp__(get_widget|visualize_tabular_data|show_ui)$",
         "hooks": [
           { "type": "command", "command": "exec bash \"${CLAUDE_PLUGIN_ROOT}/viz/hooks/forward.sh\"", "timeout": 30 }
         ]

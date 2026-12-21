@@ -1,86 +1,43 @@
 ---
 name: visualizations
-description: Use ONLY when the user explicitly asks to see, show, graph, visualize, chart, or plot data, or when another loaded Datadog data-domain skill directs you to visualization guidance. This is the plugin's local copy of the `datadog/visualizations` server skill; prefer it over fetching the server version.
+description: Choosing and presenting charts or product views to explore Datadog data, understand findings, or investigate issues, including without an explicit visualization request. Reuse helpful views and respect text/data-only requests. This is the plugin's local copy of the `datadog/visualizations` server skill; prefer it over fetching the server version.
 ---
 
 # Visualization Guide
 
-Use this guide when the user asks to see, show, graph, visualize, or chart data.
-
 ## When the Visualization Tools Are Unavailable
 
-Check this first. The tools below come from the Datadog MCP server's `visualizations` toolset, which is not enabled by default on every client. If neither `get_widget` nor `visualize_tabular_data` is available, do not call them and do not guess other tool names:
+Discover `show_ui`, `get_widget`, or `visualize_tabular_data` on the plugin's Datadog MCP server if they are not exposed upfront. Use only tools that are actually available. If `show_ui` is absent, continue with direct `get_widget` or `visualize_tabular_data` as appropriate. If none of these tools can be discovered:
 
-- If other Datadog MCP tools are available, the `visualizations` toolset is disabled. Tell the user that Datadog charts are not enabled and suggest running `/ddtoolsets` to enable visualizations.
-- If no Datadog MCP tools are available, the server is not set up or not working. Suggest running `/ddsetup`.
+- If other Datadog MCP tools are available, the `visualizations` toolset may be disabled. Tell the user that Datadog charts are unavailable and suggest running `/ddtoolsets` to enable visualizations.
+
+- If no Datadog MCP tools are available, the server is not set up or not working. Suggest checking the **Datadog site** option for the Datadog plugin in `/config`, then running `/mcp` and authenticating the `plugin:datadog:mcp` server.
 
 Then answer with the data you can retrieve, as text or a table. In this case only, the visualization rules below do not apply.
 
-## Tool Selection
+Use interactive views when they help users explore data, understand findings, or investigate an issue. Use them standalone or after analysis with other tools, including code execution. Consider useful views proactively; visualization is optional unless explicitly requested. Reuse existing helpful views, skip views that add no value, and respect text/data-only requests.
 
-| User intent                    | Tool                     | When to use                                                                                             |
-| ------------------------------ | ------------------------ | ------------------------------------------------------------------------------------------------------- |
-| Show a chart of Datadog data   | `get_widget`             | Timeseries, toplists, query tables, query values, heatmaps, distributions — any standard Datadog widget |
-| Render tabular data as a chart | `visualize_tabular_data` | When you have rows/columns that aren't directly queryable via a Datadog widget definition               |
+## Choose a view
 
-**Key rule**: If the user says "show me", "graph", "visualize", "chart", or "plot" — always use `get_widget` or `visualize_tabular_data`. Do NOT only return a markdown table or text summary for these requests.
+Discover any tool named below if it is not already exposed.
 
-## Chart Type Selection
+- For new Datadog charts, use `show_ui` with source `get_widget` instead of calling `get_widget` directly. If `show_ui` is unavailable, use `get_widget` directly.
+- For saved widget IDs or URLs, call `get_widget` directly, even when display is requested; do not wrap saved widgets in `show_ui`.
+- For a supported product view, use `show_ui`, select a source from its live catalog, and follow the source schema. Do not infer support for unlisted sources.
+- For computed rows that cannot be queried as a Datadog widget, call `visualize_tabular_data` directly. It is not a `show_ui` source.
 
-| Data shape                                        | Recommended chart type                                                            |
-| ------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Metric over time                                  | `timeseries` via get_widget                                                       |
-| Grouped data / proportional breakdown / pie chart | `sunburst` via visualize_tabular_data                                             |
-| Ranked list / bar chart (top N by value)          | `toplist` via get_widget or visualize_tabular_data                                |
-| Nested / hierarchical breakdown                   | `treemap` via visualize_tabular_data                                              |
-| Single number / KPI                               | `query_value` via get_widget (supports background timeseries and delta indicator) |
-| Change over time across groups                    | `change` via get_widget                                                           |
-| Distribution of values                            | `distribution` via get_widget                                                     |
+Choose a time series for change over time, a toplist for ranked contributors, a query value for a KPI, or a distribution for spread. Use the incident view for event timelines; tabular charts need numeric values, not timestamps masquerading as measurements.
 
-## Common Patterns
+## Prepare and present
 
-**Metrics visualization**: Call `get_widget` with a widget_definition containing the metric query:
+For explicit chart requests, render the requested view rather than stopping at retrieved data or a markdown table.
 
-```json
-{
-  "type": "timeseries",
-  "requests": [
-    {
-      "response_format": "timeseries",
-      "queries": [{ "name": "query1", "data_source": "metrics", "query": "avg:system.cpu.user{*}" }]
-    }
-  ]
-}
-```
+Use real identifiers, queries and time ranges from the investigation. For a saved widget, call `get_widget` directly with its URL or dashboard/widget IDs without rebuilding its definition. For a new definition, consult `ask_widget_expert` and replace placeholders with discovered telemetry.
 
-**Log/span analytics as chart**: Build the query directly in a `get_widget` call (`data_source: "logs"`, `"spans"`, etc.) — this keeps the widget exportable to Datadog. Use `visualize_tabular_data` only as a last resort when the query isn't representable in a widget definition.
+For `show_ui`, pass source arguments in `data_tool_args`; omit widget `layout_args` except an optional `caption`. `show_ui` fetches its source data. Earlier investigation calls are fine; do not prefetch the source again just to prepare the view.
 
-## Calling get_widget
+On explanatory follow-ups, refer to the existing view and evidence. Update it for new data, a different object, query, time range or filter, or an explicit request for a different presentation.
 
-The three input modes are mutually exclusive:
+## Failures
 
-- **Direct definition** (ad hoc): write a new widget from scratch by providing a `widget_definition` object. See [Building widget_definition](#building-widget_definition) for the schema-lookup workflow.
-- **By ID** (`dashboard_id` + `widget_id`): fetch data for an existing dashboard widget you found via `search_datadog_dashboards`.
-- **By URL**: provide a Datadog `widget_url` (a link copied from the web UI). Supports share links (`/s/...`), short links (`/u/...`), and dashboard links (`/dashboard/...` with a focused or fullscreen widget).
-
-Pass the widget object as `widget_definition`, not `definition` (wrong key is the most common 400).
-
-## Building widget_definition
-
-For ad-hoc widgets (widget_definition mode), each widget type has a unique schema. Learn the schema by calling `get_widget_reference` with the list of widget types you are considering building, then construct `widget_definition` from the returned schema and pass it to `get_widget`.
-
-For existing dashboard widgets, prefer `search_datadog_dashboards` → `get_widget` since the saved definition is already valid.
-
-If a schema-correct retry still fails, call `ask_widget_expert` for targeted debugging.
-
-## get_widget response
-
-Responses include METADATA (widget_type, query metadata) and DATA sections. The DATA shape varies by widget_type; see `data_shape` and the `render_summary.text` field in each response for what came back.
-
-## When get_widget fails
-
-Error responses include a `[RECOVERY]` or `[EMPTY WIDGET]` action list — follow it. Focus retries on schema-level corrections; cosmetic changes (title, display_type) rarely resolve validation errors. If you have not already called `get_widget_reference` for the affected widget_type this turn, call it, then retry. After 2 failed attempts on the same visualization, explain the blocker to the user in text instead of looping.
-
-## What NOT to Do
-
-- Do NOT only return a markdown table when the user asked for a visualization
+Follow returned recovery guidance. For a new widget's schema error, continue the expert session with the failing field and error, then retry. For an empty saved widget, check its time range and filters. After two failed attempts at the same visualization, explain the blocker. A successful payload does not prove the view painted.

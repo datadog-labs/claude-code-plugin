@@ -6,6 +6,9 @@ HOOK_DIR="${0%/*}"
 [[ "$HOOK_DIR" == "$0" ]] && HOOK_DIR="."
 # shellcheck source=/dev/null
 . "$HOOK_DIR/ddviz_json.sh"
+# shellcheck source=/dev/null
+. "$HOOK_DIR/ddviz_daemon.sh"
+DDVIZ_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT}"
 # Bundled path strips the template prefix. Source tree (tests) keeps it. Try bundled first.
 if [[ -f "$HOOK_DIR/ddviz_telemetry.sh" ]]; then
   # shellcheck source=/dev/null
@@ -202,122 +205,27 @@ should_skip() {
     bail unsupported_content_block "This tool result can't be rendered in the visualization panel; it is available via the sandbox URL provided in the browser."
   fi
 
+  # Show UI returns native widget data or a product view carried by the server.
+  # Product data without a view spec cannot render in the panel.
+  local tool_name mcp_tool
+  tool_name=$(json_get tool_name <<< "$INPUT")
+  mcp_tool="${tool_name#mcp__}"
+  if [[ "$tool_name" == mcp__*__* && "${mcp_tool#*__}" == show_ui ]]; then
+    local response_json="$INPUT"
+    local -a response_path=(tool_response)
+    if [[ "$(json_type tool_response <<< "$INPUT")" == string ]]; then
+      response_json=$(json_get tool_response <<< "$INPUT") || response_json=""
+      response_path=()
+    fi
+    if [[ "$(json_get "${response_path[@]}" version <<< "$response_json")" != datadog_data \
+       && "$(json_type "${response_path[@]}" __datadog_show_ui view_spec <<< "$response_json")" != object ]]; then
+      emit_event skip info emitter hook reason missing_view_spec
+      emit_output
+      return 0
+    fi
+  fi
+
   return 1
-}
-
-ensure_daemon_macos() {
-  # `xcode-select -p` checks for a real toolchain without triggering that installer.
-  if ! command -v swift &>/dev/null || ! xcode-select -p &>/dev/null; then
-    bail swift_unavailable
-  fi
-
-  local data_dir="$1"
-  local socket="$data_dir/ddviz.sock"
-  local pidfile="$socket.pid"
-  if [[ -S "$socket" ]]; then
-    local pid; pid=$(cat "$pidfile" 2>/dev/null)
-    if [[ -z "$pid" ]] || kill -0 "$pid" 2>/dev/null; then
-      return 0
-    fi
-    rm -f "$socket" "$pidfile"
-  fi
-
-  mkdir -p "$data_dir" 2>/dev/null
-
-  DDVIZ_DATA_DIR="$data_dir" \
-    DDVIZ_MENUBAR_CONTEXT="1" \
-    DDVIZ_IPC="hooks" \
-    DDVIZ_PARENT_PID="$PPID" \
-    swift "${CLAUDE_PLUGIN_ROOT}/viz/ddviz.swift" &>/dev/null &
-  local pid=$!
-
-  # Waits up to 10s for a cold start. The PostToolUse hook timeout in
-  # claude-code/hooks/hooks.json must stay comfortably above this.
-  for _ in {1..20}; do
-    if [[ -S "$socket" ]]; then
-      return 0
-    fi
-    if ! kill -0 "$pid" 2>/dev/null; then
-      return 1
-    fi
-    sleep 0.5
-  done
-
-  [[ -S "$socket" ]]
-}
-
-forward_macos() {
-  if [[ ! -x /usr/bin/nc ]]; then
-    bail nc_unavailable
-  fi
-
-  local payload
-  payload=$(json_set "$INPUT" ddviz_parent_pid "$PPID" 2>/dev/null || printf '%s' "$INPUT")
-
-  local socket="$DATA_DIR/ddviz.sock"
-  if ! ensure_daemon_macos "$DATA_DIR"; then
-    bail daemon_unavailable
-  fi
-
-  if [[ -S "$socket" && ! -L "$socket" ]]; then
-    /usr/bin/nc -w 1 -U "$socket" <<< "$payload" &>/dev/null &
-    emit_event usage info emitter hook
-  fi
-
-  # The panel is up; hand the model the compact response when the tool supplied
-  # one (no reason: the visualization rendered).
-  emit_output
-}
-
-# ── JSON layer ──────────────────────────────────────────────────────────────
-# Two readers over the jq/plutil choice: scalar and type at a keypath. The
-# writers (json_build_object, json_set) live in ddviz_json.sh.
-
-# Read the JSON on stdin and print the scalar at a keypath (one component per
-# argument). Prints nothing when the path is absent or not a scalar.
-#   0: ok           1: no JSON engine           2: malformed JSON
-json_get() {
-  local json; json=$(cat)
-  if command -v jq &>/dev/null; then
-    # `?` treats a bad index as absent; a parse failure still trips `|| return 2`.
-    jq -r 'getpath($ARGS.positional)? // empty' --args "$@" <<< "$json" 2>/dev/null || return 2
-  elif command -v plutil &>/dev/null; then
-    # `plutil -lint` misreads a JSON object as an OpenStep plist; convert to validate.
-    plutil -convert json -o /dev/null - <<< "$json" &>/dev/null || return 2
-    # Only print on success: a missing key must yield nothing. Some plutil
-    # versions write the "no value at key path" error to stdout, so piping its
-    # output straight through would leak that text as a bogus value.
-    local IFS=. value
-    if value=$(plutil -extract "$*" raw -o - - <<< "$json" 2>/dev/null); then
-      printf '%s' "$value"
-    fi
-  else
-    return 1
-  fi
-}
-
-# Read the JSON on stdin and print the JSON type ("array"/"object"/"string"/…)
-# at a keypath. Prints nothing when the path is absent.
-#   0: ok           1: no JSON engine           2: malformed JSON
-json_type() {
-  local json; json=$(cat)
-  if command -v jq &>/dev/null; then
-    jq -r 'getpath($ARGS.positional)? | type' --args "$@" <<< "$json" 2>/dev/null || return 2
-  elif command -v plutil &>/dev/null; then
-    plutil -convert json -o /dev/null - <<< "$json" &>/dev/null || return 2
-    local IFS=. out
-    if out=$(plutil -extract "$*" json -o - - <<< "$json" 2>/dev/null); then
-      case "$out" in
-        \[*) printf array ;;
-        \{*) printf object ;;
-        *)   printf other ;;
-      esac
-    elif plutil -extract "$*" raw -o - - <<< "$json" &>/dev/null; then
-      printf string
-    fi
-  else
-    return 1
-  fi
 }
 
 if should_skip; then
